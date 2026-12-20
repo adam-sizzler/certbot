@@ -5,7 +5,10 @@
 #   2. сравнивает serial сертификата, который HAProxy реально держит в памяти,
 #      с serial на диске и, если они расходятся, загружает новый через Runtime API;
 #   3. проверяет ответ HAProxy и итоговый serial — socat возвращает 0 даже тогда,
-#      когда HAProxy ответил ошибкой.
+#      когда HAProxy ответил ошибкой;
+#   4. ДО любых записей на диск проверяет, что privkey соответствует сертификату —
+#      битая пара (кривой перевыпуск, ручное вмешательство) не должна попадать
+#      в haproxy.pem, иначе HAProxy после рестарта не пройдёт проверку конфига.
 #
 # Скрипт идемпотентный и вызывается после КАЖДОГО цикла certbot renew, а не только
 # при фактическом продлении. Код возврата != 0, если HAProxy не принял сертификат.
@@ -27,6 +30,23 @@ if [ ! -s "$LIVE_DIR/fullchain.pem" ] || [ ! -s "$LIVE_DIR/privkey.pem" ]; then
     exit 1
 fi
 
+# Проверка пары сертификат/ключ ДО пересборки haproxy.pem.
+# Сравниваем публичные ключи (PEM-текстом, без хеша: хеш пустого вывода
+# при ошибке openssl выглядел бы как валидное значение): если не совпадают — старый pem на диске не трогаем,
+# HAProxy продолжает отдавать прежний валидный сертификат.
+CERT_PUB=$(openssl x509 -in "$LIVE_DIR/fullchain.pem" -noout -pubkey 2>/dev/null)
+KEY_PUB=$(openssl pkey -in "$LIVE_DIR/privkey.pem" -pubout 2>/dev/null)
+if [ -z "$CERT_PUB" ] || [ -z "$KEY_PUB" ] || [ "$CERT_PUB" != "$KEY_PUB" ]; then
+    echo "ERROR: private key in $LIVE_DIR does not match the certificate — refusing to touch $HAPROXY_CERT_PATH" >&2
+    exit 1
+fi
+
+# Сертификат уже просрочен — это не блокирует синк (HAProxy должен отдавать хоть
+# что-то), но в логах будет явно видно, что перевыпуск где-то застрял.
+if ! openssl x509 -in "$LIVE_DIR/fullchain.pem" -noout -checkend 0 >/dev/null 2>&1; then
+    echo "WARN: certificate in $LIVE_DIR is EXPIRED — certbot renewal is not working?" >&2
+fi
+
 # Совмещённый PEM собираем во временный файл и подменяем атомарно,
 # чтобы HAProxy (reload) никогда не прочитал наполовину записанный файл.
 TMP_PEM="$HAPROXY_CERT_PATH.tmp"
@@ -35,13 +55,14 @@ cat "$LIVE_DIR/fullchain.pem" "$LIVE_DIR/privkey.pem" > "$TMP_PEM" || {
     rm -f "$TMP_PEM"
     exit 1
 }
-chmod 644 "$TMP_PEM"
+chmod 600 "$TMP_PEM"
 if cmp -s "$TMP_PEM" "$HAPROXY_CERT_PATH"; then
     rm -f "$TMP_PEM"
 else
     mv -f "$TMP_PEM" "$HAPROXY_CERT_PATH"
     echo "haproxy.pem rebuilt from $LIVE_DIR"
 fi
+chmod 600 "$HAPROXY_CERT_PATH"
 
 # Serial в одном формате: HEX в верхнем регистре без ведущих нулей.
 normalize_serial() {

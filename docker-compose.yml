@@ -19,11 +19,6 @@ services:
       - certificate:/etc/letsencrypt
     env_file:
       - ".env"
-    healthcheck:
-      test: ["CMD", "sh", "-c", "[ -n \"$$DOMAIN_NAME\" ] && [ -s /etc/letsencrypt/live/$$DOMAIN_NAME/haproxy.pem ]"]
-      interval: 20s
-      timeout: 5s
-      retries: 3
     profiles: [full, certbot]
 
 volumes:

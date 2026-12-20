@@ -13,6 +13,11 @@ if [ -z "$CERT_NAME" ]; then
     exit 1
 fi
 
+# PID 1 не получает дефолтных обработчиков сигналов. Ставим trap ДО долгих операций:
+# sh выполняет его сразу после завершения текущей foreground-команды (certbot, dhparam,
+# update-haproxy.sh), а не игнорирует SIGTERM до SIGKILL. Из `sleep` в цикле выходим сразу.
+trap 'echo "Signal received, exiting"; exit 0' TERM INT
+
 echo "=== Certbot Universal Manager started for $CERT_NAME ==="
 
 # 1. Генерация dhparam — только если включено и файла нет
@@ -48,12 +53,8 @@ if [ ! -d "$LIVE_DIR" ] || [ ! -f "$LIVE_DIR/fullchain.pem" ]; then
     echo "Initial certificate issued"
 else
     echo "Certificate already exists — skipping initial issuance"
-    # Если haproxy.pem повреждён — восстанавливаем
-    if [ ! -f "$HAPROXY_CERT_PATH" ] || [ ! -s "$HAPROXY_CERT_PATH" ]; then
-        echo "haproxy.pem missing or empty — recreating..."
-        cat "$LIVE_DIR/fullchain.pem" "$LIVE_DIR/privkey.pem" > "$HAPROXY_CERT_PATH"
-        chmod 644 "$HAPROXY_CERT_PATH"
-    fi
+    # haproxy.pem не пересобираем здесь — этим занимается update-haproxy.sh
+    # (идемпотентно и с проверкой пары сертификат/ключ).
 fi
 
 # 3. Синхронизируем HAProxy (первичная загрузка сертификата).
@@ -65,10 +66,6 @@ fi
 /app/update-haproxy.sh || echo "WARN: initial HAProxy sync failed, will retry next cycle"
 
 # 4. Бесконечный цикл обновления.
-#    PID 1 не получает дефолтных обработчиков сигналов, а `sleep` в foreground их
-#    блокирует — без trap `docker stop` ждёт 10 с и убивает контейнер через SIGKILL.
-trap 'echo "Signal received, exiting"; exit 0' TERM INT
-
 echo "Starting renew loop (every ${RENEW_INTERVAL})..."
 while true; do
     echo "[$(date)] Running certbot renew..."
